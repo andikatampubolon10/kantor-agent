@@ -1,0 +1,26 @@
+# Kantor 3D Joko (skills/kantor-agent) di VPS: menampilkan pekerjaan agen Joko sebagai karyawan.
+# Data: ~/.claude/projects/-home-joko-kantor-agent/ (ditulis office-feed.mjs). Read-only, hanya 127.0.0.1.
+# Diakses lewat Joko: https://<domain-panel>/kerja (gerbang Cloudflare Access) atau terowongan SSH -> http://127.0.0.1:8795/kerja
+# Pasang: sudo cp deploy/joko-kantor.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now joko-kantor
+[Unit]
+Description=Joko - Kantor 3D (tampilan aktivitas agen)
+After=network.target joko.service
+
+[Service]
+Type=simple
+User=joko
+WorkingDirectory=/home/joko/kantor-agent
+Environment=HOME=/home/joko
+Environment=TZ=Asia/Jakarta
+Environment=KANTOR_PROJECT=/home/joko/kantor-agent
+Environment=KANTOR_PORT=8788
+Environment=KANTOR_BIND=127.0.0.1
+Environment=KANTOR_STORAGE=/home/joko/.cache/kantor-agent
+ExecStart=/usr/bin/node /home/joko/kantor-agent/skills/kantor-agent/runtime/bin/serve-node.mjs
+Restart=always
+RestartSec=10
+MemoryMax=300M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

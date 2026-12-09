@@ -1,0 +1,30 @@
+# Layanan systemd Joko di VPS Linux.
+# Pasang: sudo cp deploy/joko.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now joko
+# Log    : journalctl -u joko -f   (juga logs/joko-YYYY-MM-DD.log di folder Joko)
+# Panel  : hanya 127.0.0.1:8795 -> akses lewat terowongan: ssh -L 8795:127.0.0.1:8795 joko@<IP-VPS>
+[Unit]
+Description=Joko - Asisten WhatsApp (kantor-agent)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=joko
+WorkingDirectory=/home/joko/kantor-agent
+Environment=NODE_ENV=production
+Environment=HOME=/home/joko
+Environment=PATH=/home/joko/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=TZ=Asia/Jakarta
+# Supervisor menjaga satu instance & me-restart wa-assistant bila crash; systemd menjaga supervisor.
+ExecStart=/usr/bin/node /home/joko/kantor-agent/joko-supervisor.mjs
+Restart=always
+RestartSec=10
+# Beri waktu Joko menyimpan sesi WhatsApp sebelum dimatikan.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+# Batas memori: lindungi server 4 GB dari agen/transkripsi yang kebablasan.
+MemoryHigh=3G
+MemoryMax=3500M
+
+[Install]
+WantedBy=multi-user.target

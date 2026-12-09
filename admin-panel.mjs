@@ -101,7 +101,9 @@ export function createAdminPanel({
   extra = {}, // { 'GET nama': ({query}) => obj, 'POST nama': ({body}) => obj } — galat boleh membawa .status
   // Akses dari HP lewat Tailscale: remote.hosts() = nama HTTPS yang diizinkan (mis. laptop.tailnet.ts.net),
   // remote.info() = keterangan status, remote.qr(text) = SVG QR.
-  remote = null
+  remote = null,
+  // Domain publik lewat Cloudflare Tunnel: gate.hosts() = nama host, gate.verify(req) = cek JWT Access (lempar bila tidak sah).
+  gate = null
 }) {
   const token = loadOrCreateAdminToken(tokenFile);
   const sessionValue = crypto.createHmac('sha256', token).update('joko-admin-session-v1').digest('hex');
@@ -109,9 +111,12 @@ export function createAdminPanel({
   const remoteHosts = () => {
     try { return (remote?.hosts() || []).map(h => String(h).toLowerCase()); } catch { return []; }
   };
-  const hostAllowed = (host) => localHosts.has(host) || remoteHosts().includes(host);
+  const gateHosts = () => {
+    try { return (gate?.hosts() || []).map(h => String(h).toLowerCase()); } catch { return []; }
+  };
+  const hostAllowed = (host) => localHosts.has(host) || remoteHosts().includes(host) || gateHosts().includes(host);
   const originAllowed = (origin) =>
-    [...localHosts].some(h => origin === `http://${h}`) || remoteHosts().some(h => origin === `https://${h}`);
+    [...localHosts].some(h => origin === `http://${h}`) || [...remoteHosts(), ...gateHosts()].some(h => origin === `https://${h}`);
   const htmlFile = path.join(HERE, 'admin-ui.html');
   const failures = []; // waktu login gagal (batasi tebakan token)
 
@@ -296,6 +301,12 @@ export function createAdminPanel({
       // Nama Tailscale baru (mis. panel baru saja dibagikan): cek ulang status sekali sebelum menolak.
       if (!hostAllowed(host) && remote?.refresh && /\.ts\.net$/.test(host)) await remote.refresh().catch(() => {});
       if (!hostAllowed(host)) throw new HttpError(403, 'Host tidak diizinkan.');
+      if (gateHosts().includes(host)) {
+        try { await gate.verify(req); } catch (err) {
+          console.warn(`[Admin] ⛔ Akses ${host} ditolak: ${err.message}`);
+          throw new HttpError(403, 'Akses ditolak: login Cloudflare Access diperlukan.');
+        }
+      }
       await route(req, res, url);
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;

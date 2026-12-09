@@ -23,9 +23,18 @@ const MAX_ANALYSIS_CHARS = 400_000;
 
 export class TranscribeError extends Error {}
 
-export function defaultTools({ env = process.env } = {}) {
+export function defaultTools({ env = process.env, platform = process.platform } = {}) {
+  if (platform !== 'win32') {
+    // Linux/VPS: ffmpeg dari paket sistem, whisper.cpp + model di ~/.local/opt/whisper (deploy/pasang-transkrip-linux.sh)
+    const base = path.join(env.HOME || os.homedir(), '.local', 'opt', 'whisper');
+    return {
+      ffmpeg: env.JOKO_FFMPEG || '/usr/bin/ffmpeg',
+      whisper: env.JOKO_WHISPER_CLI || path.join(base, 'whisper-cli'),
+      model: env.JOKO_WHISPER_MODEL || path.join(base, 'models', WHISPER_MODEL_FILE)
+    };
+  }
   const base = path.join(env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs');
-  const exe = process.platform === 'win32' ? '.exe' : '';
+  const exe = '.exe';
   return {
     ffmpeg: env.JOKO_FFMPEG || path.join(base, 'ffmpeg', 'bin', `ffmpeg${exe}`),
     whisper: env.JOKO_WHISPER_CLI || path.join(base, 'whisper', `whisper-cli${exe}`),

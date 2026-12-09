@@ -102,6 +102,8 @@ import {
 } from './connectors.mjs';
 import { createSkillStore } from './skill-store.mjs';
 import { createTailscaleAccess } from './tailscale-access.mjs';
+import { createCfAccessVerifier, parsePanelHosts } from './cf-access.mjs';
+import { createOfficeFeed } from './office-feed.mjs';
 import { createActivityLog, summarizeUsage, summarizeTools, listConversations, conversationMessages } from './activity-log.mjs';
 import {
   checkMediaLimits,
@@ -226,9 +228,17 @@ async function callAgy(args) {
 const OWNER_MCP_ALLOW = Object.freeze(['joko']);
 
 const PORT = parseInt(process.env.PORT || '8795', 10);
+
+// Kantor 3D Joko (office-feed.mjs + skills/kantor-agent): aktif di server Linux, atau bila JOKO_OFFICE_FEED=1.
+// Di laptop Windows mati secara bawaan supaya tidak bercampur dengan kantor sesi Claude Code.
+const OFFICE_FEED_ON = process.env.JOKO_OFFICE_FEED === '1' || (process.platform !== 'win32' && process.env.JOKO_OFFICE_FEED !== '0');
+const NOOP_OFFICE_JOB = { id: null, step() {}, end() {} };
+const officeFeed = OFFICE_FEED_ON
+  ? createOfficeFeed({ projectDir: process.cwd() })
+  : { root: null, activeCount: () => 0, start: () => NOOP_OFFICE_JOB };
 const AGY_PATH = process.platform === 'win32'
   ? 'C:\\Users\\andik\\.gemini\\bin\\agy.exe'
-  : (process.env.AGY_PATH || '/home/ubuntu/.local/bin/agy');
+  : (process.env.AGY_PATH || path.join(process.env.HOME || '/home/joko', '.local', 'bin', 'agy'));
 
 const BRAIN_DIR = process.platform === 'win32'
   ? 'C:\\Users\\andik\\.gemini\\antigravity\\brain'
@@ -837,6 +847,9 @@ async function askAgyCli(promptBody, { persona, persist, targetRecipient, routeT
   }
 
   const runInfo = { at: Date.now(), model, tier: route.tier, reason: route.reason, persist: !!persist, chat: targetRecipient ? chatKey(targetRecipient) : (label || null), label: label || (persist ? 'owner' : 'jadwal') };
+  // Kantor 3D: satu karyawan per pekerjaan (hanya label tugas, tanpa isi pesan/kontak).
+  const officeJob = officeFeed.start({ kind: label || (persist ? 'chat' : 'jadwal'), title: cwd ? path.basename(cwd) : '' });
+  officeJob.step(`Berpikir dengan ${model || 'model bawaan'}`);
   try {
     const perm = ownerMcp();
     const run = (m) => runAgyCli({ agyPath: AGY_PATH, prompt, resumeId, timeoutMs, env: agyEnv(), allowMcpServers: perm.servers, denyMcpTools: perm.deny, model: m, ...(cwd ? { cwd } : {}) });
@@ -852,6 +865,7 @@ async function askAgyCli(promptBody, { persona, persist, targetRecipient, routeT
       console.warn(`[Agent] ⚠️ Model ${model} gagal (${String(err.message).slice(0, 160)}). Mengulang dengan ${backup}...`);
       runInfo.fallbackFrom = model;
       runInfo.model = backup;
+      officeJob.step(`Pindah ke model cadangan ${backup}`);
       result = await run(backup);
       note = `\n\n_(Catatan: model utama sedang tidak tersedia, jadi jawaban ini dikerjakan dengan model cadangan ${backup}.)_`;
     }
@@ -879,6 +893,7 @@ async function askAgyCli(promptBody, { persona, persist, targetRecipient, routeT
     if (progressTimer) clearTimeout(progressTimer);
     runInfo.ms = Date.now() - runInfo.at;
     runInfo.ok = runInfo.ok === true;
+    officeJob.end({ ok: runInfo.ok, note: runInfo.ok ? `${Math.max(1, Math.round(runInfo.ms / 1000))} dtk` : (runInfo.error === 'timeout' ? 'waktu habis' : 'galat') });
     recordAgentRun(runInfo);
   }
 }
@@ -2500,9 +2515,14 @@ const panelExtra = {
 
 // Akses panel dari HP lewat Tailscale (lihat tailscale-access.mjs & siapkan-panel-hp.bat).
 const tailscale = createTailscaleAccess({ port: PORT });
+// Akses panel lewat domain publik (Cloudflare Tunnel + Access) — lihat cf-access.mjs & deploy/joko.service.
+const PANEL_HOSTS = parsePanelHosts(process.env.JOKO_PANEL_HOSTS);
+const cfAccess = createCfAccessVerifier({ team: process.env.JOKO_CF_ACCESS_TEAM, aud: process.env.JOKO_CF_ACCESS_AUD });
+if (PANEL_HOSTS.length) console.log(`[Admin] 🌐 Panel publik: ${PANEL_HOSTS.join(', ')} (Cloudflare Access ${cfAccess.configured ? 'diverifikasi' : 'BELUM dikonfigurasi → semua ditolak'})`);
 
 const adminPanel = createAdminPanel({
   extra: panelExtra,
+  gate: { hosts: () => PANEL_HOSTS, verify: (req) => cfAccess.verify(req) },
   remote: { hosts: tailscale.hosts, info: tailscale.info, refresh: tailscale.refresh, qr: (text) => renderQrSvg(text, 240) },
   port: PORT,
   tokenFile: path.join(process.cwd(), '.joko-admin-token'),
@@ -2598,7 +2618,45 @@ const adminPanel = createAdminPanel({
 });
 
 // Setup HTTP Server lokal (Status Health-Check & endpoint /test-send, diakses via SSH ke 127.0.0.1)
+const KANTOR_PORT = parseInt(process.env.KANTOR_PORT || '8788', 10);
+
+/** Teruskan /kerja/* (GET saja) ke server Kantor 3D lokal (layanan joko-kantor, 127.0.0.1:KANTOR_PORT). */
+function proxyKantor(req, res) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end(); return; }
+  const up = http.request({ host: '127.0.0.1', port: KANTOR_PORT, path: req.url, method: req.method, headers: { host: `127.0.0.1:${KANTOR_PORT}`, accept: req.headers.accept || '*/*' }, timeout: 15000 }, (r) => {
+    res.writeHead(r.statusCode || 502, r.headers);
+    r.pipe(res);
+  });
+  up.on('timeout', () => up.destroy(new Error('timeout')));
+  up.on('error', () => {
+    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Kantor 3D belum berjalan (layanan joko-kantor).');
+  });
+  up.end();
+}
+
 const server = http.createServer(async (req, res) => {
+  const reqHost = String(req.headers.host || '').toLowerCase();
+  const reqPath = (req.url || '/').split('?')[0];
+  const isKantor = reqPath === '/kerja' || reqPath.startsWith('/kerja/');
+  if (PANEL_HOSTS.includes(reqHost)) {
+    // Domain publik (Cloudflare Tunnel): hanya panel & kantor; rute lain (tautkan WA, tools, tes) tetap lokal saja.
+    if (isKantor) {
+      try { await cfAccess.verify(req); } catch (err) {
+        console.warn(`[Kantor] ⛔ Akses ${reqHost} ditolak: ${err.message}`);
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Akses ditolak: login Cloudflare Access diperlukan.');
+        return;
+      }
+      proxyKantor(req, res);
+      return;
+    }
+    if (reqPath !== '/admin' && !reqPath.startsWith('/admin/')) { res.writeHead(404); res.end(); return; }
+  } else if (isKantor) {
+    // Lokal (terowongan SSH) saja; host lain ditolak (cegah DNS rebinding).
+    if (reqHost === `127.0.0.1:${PORT}` || reqHost === `localhost:${PORT}`) proxyKantor(req, res);
+    else { res.writeHead(403); res.end(); }
+    return;
+  }
   if (await adminPanel(req, res)) return;
   if (req.url?.startsWith('/tools/')) {
     await handleToolsRequest(req, res).catch(err => {
