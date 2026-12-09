@@ -1,19 +1,43 @@
 /**
  * Pemilihan model Antigravity per permintaan.
  * ------------------------------------------------------------
- *  - Tugas BERAT (membuat file, laporan, analisis) -> model kuat (bawaan Claude Opus 4.6 Thinking).
- *  - Obrolan biasa & pertanyaan cepat -> model ringan (bawaan Gemini 3.8 Flash High):
+ *  - Tugas BERAT (membuat file, laporan, analisis) -> model kuat (bawaan Gemini 4 Hydrogen High).
+ *  - Obrolan biasa & pertanyaan cepat -> model ringan (bawaan Gemini 4 Hydrogen Medium):
  *    cepat dan hemat kuota.
  * Dapat diatur lewat env: JOKO_MODEL_HEAVY, JOKO_MODEL_LIGHT, JOKO_MODEL_ROUTING=off
  * (off = selalu model ringan), atau lewat panel admin (/admin) yang menyimpan pengaturan
  * ke .joko-settings.json — pengaturan panel menang atas env.
  */
 
-export const DEFAULT_HEAVY_MODEL = 'claude-opus-4-6-thinking';
-export const DEFAULT_LIGHT_MODEL = 'gemini-3.8-flash-high';
+// Des 2026: Antigravity menghapus Claude/GPT/Gemini 3.8; tersisa Gemini 4 Hydrogen. Bila model yang
+// diatur hilang lagi, askAgyCli memakai replacementModel() dari daftar live (lihat wa-assistant.mjs).
+export const DEFAULT_HEAVY_MODEL = 'gemini-4-hydrogen-high';
+export const DEFAULT_LIGHT_MODEL = 'gemini-4-hydrogen-medium';
+
+/** Galat agy saat model tidak (lagi) tersedia. */
+export const UNKNOWN_MODEL_RE = /not recognized as a known model|invalid model selection/i;
+
+/**
+ * Pengganti untuk model yang hilang, dari daftar id model live (urutan Antigravity).
+ * Utamakan tingkat penalaran yang sama (-xhigh/-high/-medium/-low); tier 'berat' -> high, 'ringan' -> medium.
+ * @returns {string|null}
+ */
+export function replacementModel(missing, liveIds = [], tier = 'ringan') {
+  const ids = liveIds.filter(id => id && id !== missing);
+  if (!ids.length) return null;
+  const level = (id) => (String(id).match(/-(xhigh|high|medium|low)$/) || [])[1] || null;
+  const want = level(missing) || (tier === 'berat' ? 'high' : 'medium');
+  return ids.find(id => level(id) === want)
+    || ids.find(id => level(id) === (tier === 'berat' ? 'high' : 'medium'))
+    || ids[0];
+}
 
 /** Model yang dikenal Antigravity CLI (pilihan di panel admin). */
 export const KNOWN_MODELS = [
+  { id: 'gemini-4-hydrogen-high', label: 'Gemini 4 Hydrogen (High)', note: 'penalaran tinggi' },
+  { id: 'gemini-4-hydrogen-xhigh', label: 'Gemini 4 Hydrogen (XHigh)', note: 'penalaran terdalam, paling lambat' },
+  { id: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)', note: 'seimbang' },
+  { id: 'gemini-4-hydrogen-low', label: 'Gemini 4 Hydrogen (Low)', note: 'tercepat' },
   { id: 'claude-opus-4-6-thinking', label: 'Claude Opus 4.6 Thinking', note: 'paling kuat, lebih lambat' },
   { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', note: 'kuat & lebih cepat' },
   { id: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash High', note: 'cepat, hemat kuota' },

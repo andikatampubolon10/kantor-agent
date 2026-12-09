@@ -86,7 +86,8 @@ import { createAgentQueue } from './agent-queue.mjs';
 import { runAgyCli, runAgyCliLegacy, AgentTimeoutError } from './agy-cli.mjs';
 import {
   pickModel, fallbackModel, effectiveModelConfig, setModelSettings, getModelSettings,
-  normalizeModelSettings, builtinTriggers, parseAgyModels, mergeModelCatalog, findModel, parseModelCommand
+  normalizeModelSettings, builtinTriggers, parseAgyModels, mergeModelCatalog, findModel, parseModelCommand,
+  UNKNOWN_MODEL_RE, replacementModel
 } from './model-router.mjs';
 import { createAdminPanel } from './admin-panel.mjs';
 import { createTradingRunner, createIndodaxMarket } from './trading-runner.mjs';
@@ -834,7 +835,8 @@ async function askAgyCli(promptBody, { persona, persist, targetRecipient, routeT
   const prompt = resumeId ? promptBody : `${persona}\n\n${promptBody}`;
   // Pilih model dari teks permintaan asli (bukan konteks/persona yang panjang).
   const route = pickModel(routeText ?? promptBody);
-  const model = route.model;
+  // Model yang sudah diketahui hilang langsung diganti (lihat substituteMissingModel).
+  const model = missingModelSubs.get(route.model) || route.model;
 
   console.log(`[Agent] ☁️ Antigravity CLI (${resumeId ? `lanjut sesi ${resumeId.slice(0, 8)}` : (persist ? 'sesi baru' : 'sekali jalan')}, model ${model} — ${route.tier}: ${route.reason})...`);
 
@@ -856,11 +858,20 @@ async function askAgyCli(promptBody, { persona, persist, targetRecipient, routeT
     let result;
     let note = '';
     try {
-      result = await run(model);
+      try {
+        result = await run(model);
+      } catch (err) {
+        // Model sudah dihapus Antigravity: pakai pengganti dari daftar live (diingat & dikabarkan sekali).
+        const alt = UNKNOWN_MODEL_RE.test(String(err.message || '')) ? await substituteMissingModel(model, route.tier) : null;
+        if (!alt) throw err;
+        runInfo.model = alt;
+        officeJob.step(`Model ${model} tidak tersedia, pakai ${alt}`);
+        result = await run(alt);
+      }
     } catch (err) {
       // Model utama gagal (mis. kuota habis / model tidak tersedia): ulangi sekali dengan
       // model cadangan. Timeout TIDAK diulang (tugas sudah berjalan lama).
-      const backup = fallbackModel();
+      const backup = missingModelSubs.get(fallbackModel()) || fallbackModel();
       if (!backup || !model || model === backup || err instanceof AgentTimeoutError || err.code === 'AGY_LEGACY') throw err;
       console.warn(`[Agent] ⚠️ Model ${model} gagal (${String(err.message).slice(0, 160)}). Mengulang dengan ${backup}...`);
       runInfo.fallbackFrom = model;
@@ -896,6 +907,22 @@ async function askAgyCli(promptBody, { persona, persist, targetRecipient, routeT
     officeJob.end({ ok: runInfo.ok, note: runInfo.ok ? `${Math.max(1, Math.round(runInfo.ms / 1000))} dtk` : (runInfo.error === 'timeout' ? 'waktu habis' : 'galat') });
     recordAgentRun(runInfo);
   }
+}
+
+// Model yang dihapus Antigravity -> pengganti dari daftar live (in-memory; hilang saat restart, lalu
+// dicari ulang otomatis). Mas dikabari sekali per model supaya bisa mengatur pilihan tetap.
+const missingModelSubs = new Map();
+async function substituteMissingModel(missing, tier) {
+  if (!missing) return null;
+  if (missingModelSubs.has(missing)) return missingModelSubs.get(missing);
+  const live = await refreshAgyModels({ maxAgeMs: 0 }).catch(() => []);
+  const alt = replacementModel(missing, live.map(m => m.id), tier);
+  if (!alt) return null;
+  missingModelSubs.set(missing, alt);
+  console.warn(`[Model] ⚠️ Model ${missing} tidak tersedia di Antigravity; sementara diganti ${alt}.`);
+  sendWhatsApp(OWNER_NUMBER, `⚠️ Model *${missing}* sudah tidak tersedia di Antigravity, jadi Joko sementara memakai *${alt}*.\n\nModel yang tersedia: ${live.map(m => m.id).join(', ')}.\nAtur pilihan tetap dengan *Joko ganti model berat/ringan/cadangan ke <nama>* atau lewat panel.`)
+    .catch(e => console.error('[Model] Gagal mengabari owner:', e.message));
+  return alt;
 }
 
 // Riwayat singkat panggilan agen (in-memory) untuk panel admin.
@@ -1951,6 +1978,7 @@ function applyModelSettings(input, source = 'panel') {
   saved.updatedAt = new Date().toISOString();
   writeJsonAtomic(SETTINGS_FILE, saved);
   setModelSettings(model);
+  missingModelSubs.clear(); // pilihan baru dari Mas: cek ulang ketersediaan dari awal
   const cfg = effectiveModelConfig();
   console.log(`[${source === 'panel' ? 'Admin' : 'Model'}] ⚙️ Pengaturan model ${model ? 'disimpan' : 'dikembalikan ke bawaan'} (${source}): berat ${cfg.heavy}, ringan ${cfg.light}, mode ${cfg.routing}, cadangan ${cfg.fallbackEnabled ? cfg.fallback : 'mati'}.`);
   return cfg;

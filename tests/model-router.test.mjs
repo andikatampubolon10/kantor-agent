@@ -108,3 +108,16 @@ test('perintah model WhatsApp', async () => {
   assert.equal(parseModelCommand('Joko jelaskan model bisnis startup'), null);
   assert.equal(parseModelCommand('Joko buat model 3D rumah'), null);
 });
+
+test('model hilang dari Antigravity: pengganti setingkat dari daftar live', async () => {
+  const { replacementModel, UNKNOWN_MODEL_RE } = await import('../model-router.mjs');
+  const live = ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-xhigh', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low'];
+  assert.equal(replacementModel('gemini-3.8-flash-high', live, 'ringan'), 'gemini-4-hydrogen-high');
+  assert.equal(replacementModel('gemini-3.8-flash-low', live, 'ringan'), 'gemini-4-hydrogen-low');
+  assert.equal(replacementModel('claude-opus-4-6-thinking', live, 'berat'), 'gemini-4-hydrogen-high');
+  assert.equal(replacementModel('gpt-oss-120b', live, 'ringan'), 'gemini-4-hydrogen-medium');
+  assert.equal(replacementModel('x-medium', ['a-b'], 'ringan'), 'a-b', 'tanpa yang setingkat -> model pertama');
+  assert.equal(replacementModel('x', [], 'berat'), null);
+  assert.ok(UNKNOWN_MODEL_RE.test('invalid model selection (--model "gemini-3.8-flash-high"): model gemini-3.8-flash-high is not recognized as a known model'));
+  assert.equal(UNKNOWN_MODEL_RE.test('quota exceeded'), false);
+});
