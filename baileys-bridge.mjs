@@ -47,6 +47,10 @@ const HEALTH_WINDOW_MS = 10 * 60 * 1000;
 const HEALTH_WARN_COUNT = 5;
 const health = { lastInboundAt: 0, lastDecryptFailAt: 0, decryptFailures: [] };
 let lastHealthWarnAt = 0;
+// Pendengar untuk pemantau kesehatan (health-monitor.mjs): pesan masuk & putus-sambung.
+let healthListener = null;
+export function setBaileysHealthListener(fn) { healthListener = typeof fn === 'function' ? fn : null; }
+function emitHealth(ev) { try { healthListener?.(ev); } catch {} }
 function noteDecryptFailure() {
   const now = Date.now();
   health.lastDecryptFailAt = now;
@@ -268,6 +272,7 @@ export async function initBaileys({ onMessage, ownerNumber = DEFAULT_OWNER_NUMBE
         }
 
         console.log(`[Baileys] ⚠️ Koneksi terputus (Status: ${statusCode || 'Unknown'}). Reconnect: ${shouldReconnect}`);
+        emitHealth({ event: 'disconnect', code: statusCode || null });
 
         if (statusCode === DisconnectReason?.loggedOut) {
           console.warn('[Baileys] 🛑 Sesi telah dikeluarkan dari HP. Menghapus sesi lama...');
@@ -323,6 +328,7 @@ export async function initBaileys({ onMessage, ownerNumber = DEFAULT_OWNER_NUMBE
 
         // Pesan dari pihak lain berhasil didekripsi: sesi enkripsi sehat.
         health.lastInboundAt = Date.now();
+        emitHealth({ event: 'inbound', live: type === 'notify' });
 
         // Cegah pemrosesan duplikat: Jika ID pesan ini sudah pernah diproses (misal event notify + append), lewati
         if (m.key?.id) {

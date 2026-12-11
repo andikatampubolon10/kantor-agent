@@ -42,3 +42,5 @@ baileys_auth_backup_*/
 .joko-trading.arsip-*.json
 .joko-coding.json
 .joko-coding-diff/
+.joko-health.json
+.joko-alert-email.json

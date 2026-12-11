@@ -146,8 +146,11 @@ import {
   getBaileysStatus,
   getPairingInfo,
   closeBaileys,
-  getGroupSubject
+  getGroupSubject,
+  setBaileysHealthListener
 } from './baileys-bridge.mjs';
+import { createHealthMonitor } from './health-monitor.mjs';
+import { loadMailConfig, sendMail } from './mailer.mjs';
 import { renderLinkPage, renderQrSvg } from './link-page.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -930,6 +933,7 @@ const recentAgentRuns = [];
 function recordAgentRun(info) {
   recentAgentRuns.unshift(info);
   if (recentAgentRuns.length > 20) recentAgentRuns.length = 20;
+  healthMonitor.recordAgent({ ok: info.ok, error: info.error });
   const { at, ...rest } = info;
   activity.append({ type: 'agent', t: at, ...rest });
 }
@@ -1438,6 +1442,10 @@ async function processIncomingMessage({ rawSender, rawMessage = '', senderName =
         if (isOwner && userPrompt && !media && await handleOwnerMemoryCommand(userPrompt, targetRecipient, isGroup)) {
           return;
         }
+        // Kesehatan: "Joko cek kesehatan", "/kesehatan", "Joko tes alarm" (OWNER saja)
+        if (isOwner && userPrompt && !media && await handleHealthCommand(userPrompt, targetRecipient)) {
+          return;
+        }
         // Paper trading: "status trading", "stop trading", "lanjut trading" (OWNER saja)
         if (isOwner && userPrompt && !media && await handleTradingCommand(userPrompt, targetRecipient)) {
           return;
@@ -1681,6 +1689,7 @@ _🛡️ Proteksi Privasi Aktif:_ Joko hanya akan merespons jika diawali dengan 
 *Fitur & Jadwal:*
 • \`/jadwal\` : Melihat daftar jadwal/pengingat aktif
 • \`/status\` : Cek status sistem & memori Joko
+• \`/kesehatan\` : Laporan kesehatan Joko (WhatsApp, AI, server)
 • \`/baru\` : Reset sesi percakapan`);
           }
           return;
@@ -2133,6 +2142,74 @@ const trading = createTradingRunner({
   },
   notify: (text) => sendWhatsApp(OWNER_NUMBER, text)
 });
+
+// ---------- Pemantau kesehatan (health-monitor.mjs): alarm + laporan harian 07.00 WIB ----------
+const ALERT_EMAIL_FILE = path.join(process.cwd(), '.joko-alert-email.json');
+const JOKO_STARTED_AT = Date.now();
+function systemHealth() {
+  const out = { uptimeMs: Date.now() - JOKO_STARTED_AT };
+  try {
+    const s = fs.statfsSync(process.cwd());
+    out.diskFreePct = (s.bavail / s.blocks) * 100;
+  } catch {}
+  try {
+    // MemAvailable (Linux) lebih jujur daripada os.freemem() yang tidak menghitung cache.
+    const m = /MemAvailable:\s+(\d+)/.exec(fs.readFileSync('/proc/meminfo', 'utf8'));
+    if (m) out.memAvailMb = Number(m[1]) / 1024;
+  } catch {}
+  return out;
+}
+function tradingHealth() {
+  const s = trading.status();
+  if (!s.state || !s.stats) return null;
+  const last = s.state.decisions?.[s.state.decisions.length - 1];
+  const wibClock = (t) => new Date(t).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  return {
+    ...s.stats,
+    lastDecision: last ? `${last.id} ${wibClock(last.t)}${last.ok ? '' : ' (gagal)'}` : null,
+    lastError: s.lastError || null
+  };
+}
+async function checkLibraryUpdates() {
+  const name = '@whiskeysockets/baileys';
+  const current = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'node_modules', name, 'package.json'), 'utf8')).version;
+  const res = await fetch(`https://registry.npmjs.org/${name}/latest`, { signal: AbortSignal.timeout(15000) });
+  if (!res.ok) throw new Error(`registry npm HTTP ${res.status}`);
+  const { version: latest } = await res.json();
+  return [{ name: 'Baileys (WhatsApp)', current, latest }];
+}
+const healthMonitor = createHealthMonitor({
+  file: path.join(process.cwd(), '.joko-health.json'),
+  sendWhatsApp: (text) => sendWhatsApp(OWNER_NUMBER, text),
+  sendEmail: async (subject, text) => {
+    const cfg = loadMailConfig(ALERT_EMAIL_FILE);
+    if (!cfg) throw new Error('email alarm belum diatur');
+    return sendMail(cfg, { subject, text });
+  },
+  emailEnabled: () => !!loadMailConfig(ALERT_EMAIL_FILE),
+  probes: {
+    wa: () => getBaileysStatus(),
+    system: systemHealth,
+    trading: tradingHealth,
+    models: () => { const c = effectiveModelConfig(); return { heavy: c.heavy, light: c.light, fallback: c.fallbackEnabled ? c.fallback : 'mati' }; }
+  },
+  checkUpdates: checkLibraryUpdates
+});
+
+/** Perintah owner: "Joko cek kesehatan" / "/kesehatan", "Joko tes alarm". */
+async function handleHealthCommand(text, targetRecipient) {
+  const t = String(text || '').trim().toLowerCase().replace(/^joko[,\s]+/, '').replace(/[.!?]+$/, '').trim();
+  if (/^(\/kesehatan|kesehatan(\s+joko)?|(cek|status|laporan)\s+kesehatan(\s+joko)?)$/.test(t)) {
+    await sendWhatsApp(targetRecipient, healthMonitor.statusText());
+    return true;
+  }
+  if (/^(tes|test|uji)\s+alarm$/.test(t)) {
+    const r = await healthMonitor.sendTestAlarm();
+    await sendWhatsApp(targetRecipient, `Tes alarm terkirim — WhatsApp: ${r.wa ? '✅' : '❌'}, email cadangan: ${r.mail ? '✅' : (loadMailConfig(ALERT_EMAIL_FILE) ? '❌ gagal (lihat log)' : '⚠️ belum diatur')}.`);
+    return true;
+  }
+  return false;
+}
 
 /** Perintah WhatsApp owner: "status trading", "stop trading", "lanjut trading", "analisis trading sekarang". */
 async function handleTradingCommand(text, targetRecipient) {
@@ -2818,6 +2895,13 @@ server.listen(PORT, '127.0.0.1', async () => {
   purgeMedia();
   setInterval(purgeMedia, 60 * 60 * 1000).unref();
 
+  // Pemantau kesehatan: catat pesan masuk & putus-sambung, periksa tiap 5 menit.
+  setBaileysHealthListener((ev) => {
+    if (ev.event === 'inbound') healthMonitor.recordInbound({ live: ev.live });
+    else if (ev.event === 'disconnect') healthMonitor.recordDisconnect(ev.code);
+  });
+  healthMonitor.start();
+
   // Mulai Koneksi Langsung WhatsApp Multi-Device via Baileys
   try {
     initBaileys({
@@ -2916,6 +3000,7 @@ server.listen(PORT, '127.0.0.1', async () => {
     if (exiting) return;
     exiting = true;
     console.log(`[Joko] Berhenti rapi (${reason})...`);
+    try { healthMonitor.stop(); } catch {}
     try { await closeBaileys(); } catch {}
     process.exit(0);
   };
